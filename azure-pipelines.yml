@@ -1,0 +1,114 @@
+trigger:
+  - main
+
+# Chargement des secrets via Azure Key Vault (variable group)
+variables:
+- group: kv-docker
+
+pool:
+  vmImage: ubuntu-latest
+
+stages:
+
+# =============================================================
+#                      CI : Build + Tests
+# =============================================================
+- stage: CI
+  displayName: "Build & Test PetClinic WAR"
+  jobs:
+  - job: Build
+    displayName: "Maven Build + Unit Tests"
+
+    steps:
+
+    # Checkout
+    - checkout: self
+
+    # Installer Java
+    - task: UseJavaVersion@1
+      inputs:
+        versionSpec: '17'
+
+    # Build + tests
+    - script: |
+        echo "===== Running Maven build ====="
+        mvn -B -DskipTests clean package
+        echo "===== Running Unit Tests ====="
+        mvn test
+      displayName: "Maven Build & Tests"
+
+    # Publier l’artifact WAR pour debug ou release
+    - task: PublishPipelineArtifact@1
+      inputs:
+        targetPath: "$(System.DefaultWorkingDirectory)/target"
+        artifactName: "warArtifact"
+      displayName: "Publish WAR Artifact"
+
+
+# =============================================================
+#                CD : Build Docker Image + Push
+# =============================================================
+- stage: DOCKER
+  displayName: "Build & Push Docker Image"
+  dependsOn: CI
+
+  jobs:
+  - job: DockerImage
+    displayName: "Build and Push Image"
+
+    steps:
+
+    # Récupérer le WAR de CI
+    - task: DownloadPipelineArtifact@2
+      inputs:
+        artifactName: warArtifact
+        targetPath: "$(Pipeline.Workspace)/war"
+      displayName: "Download WAR Artifact"
+
+    # Vérifier contenu
+    - script: |
+        echo "===== WAR content ====="
+        ls -l $(Pipeline.Workspace)/war
+      displayName: "List WAR artifact"
+
+    # Copier le WAR vers la racine du projet Docker (si ton Dockerfile l'attend)
+    - script: |
+        cp $(Pipeline.Workspace)/war/*.war .
+      displayName: "Copy WAR to Docker context"
+
+    # -------------------------------
+    # Docker Login using Key Vault secrets
+    # -------------------------------
+    - script: |
+        echo "Logging to Docker Registry: $(docker-registry)"
+        echo "$(docker-password)" | docker login \
+          $(docker-registry) \
+          --username $(docker-username) \
+          --password-stdin
+      displayName: "Docker Login (Key Vault)"
+
+    # -------------------------------
+    # Docker Build
+    # -------------------------------
+    - script: |
+        IMAGE_NAME="$(docker-registry)/$(docker-repo-name):$(Build.BuildId)"
+        echo "Building Docker Image: $IMAGE_NAME"
+
+        docker build -t $IMAGE_NAME .
+      displayName: "Docker Build"
+
+    # -------------------------------
+    # Docker Push
+    # -------------------------------
+    - script: |
+        IMAGE_NAME="$(docker-registry)/$(docker-repo-name):$(Build.BuildId)"
+        echo "Pushing Docker Image: $IMAGE_NAME"
+
+        docker push $IMAGE_NAME
+      displayName: "Docker Push"
+
+    # Afficher l’URL de l’image créée
+    - script: |
+        echo "Docker image published:"
+        echo "$(docker-registry)/$(docker-repo-name):$(Build.BuildId)"
+      displayName: "Show Published Image Info"
